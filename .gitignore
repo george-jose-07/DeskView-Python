@@ -1,0 +1,41 @@
+from pathlib import Path
+
+content = """# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller build output
+/build/
+/dist/
+*.manifest
+*.spec.bak
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Local machine-specific/runtime data
+/device_id.txt
+**/device_id.txt
+
+# Secrets - never commit service account credentials
+/serviceAccountKey.json
+**/serviceAccountKey.json
+
+# Editor / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+"""
+
+path = Path("/mnt/data/.gitignore")
+path.write_text(content, encoding="utf-8")
+print(f"Created {path}")
