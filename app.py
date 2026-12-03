@@ -1,4 +1,6 @@
+import configparser
 import ctypes
+import datetime
 import json
 import os
 import platform
@@ -18,16 +20,38 @@ import pystray
 import sv_ttk
 from PIL import Image, ImageDraw
 
+from settings_ui import SettingsFrame
+from signup_ui import SignUpForm, firebase_send_password_reset, firebase_sign_up
+
 try:
     import keyring  # saves the login in Windows Credential Manager
 except ImportError:
     keyring = None
 
-# Firebase console -> Project settings -> General -> "Web API Key" (not a secret)
-FIREBASE_WEB_API_KEY = "AIzaSyAMuSgm82GSfw3LfqMr5_rKOzMHsOAuIPc"
-
 FROZEN = getattr(sys, "frozen", False)      # True when running as DeskView.exe
 START_HIDDEN = "--hidden" in sys.argv       # set by the "start with Windows" entry
+
+# The folder that holds DeskView.exe (or app.py when running from source)
+APP_DIR = (os.path.dirname(sys.executable) if FROZEN
+           else os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE = os.path.join(APP_DIR, "config.ini")
+CONFIG_HELP = ("config.ini was not found or has no web_api_key.\n"
+               f"Create it in {APP_DIR} (copy config.ini) and restart DeskView.")
+
+
+def load_web_api_key():
+    """Reads the Firebase Web API key from config.ini, so it isn't in the code.
+    (Firebase console -> Project settings -> General -> "Web API Key")"""
+    parser = configparser.ConfigParser()
+    try:
+        if not parser.read(CONFIG_FILE, encoding="utf-8"):
+            return ""
+        return parser.get("firebase", "web_api_key", fallback="").strip().strip('"')
+    except configparser.Error:
+        return ""
+
+
+FIREBASE_WEB_API_KEY = load_web_api_key()
 
 
 # ---------- only one copy at a time ----------
@@ -56,6 +80,8 @@ except Exception as e:  # missing key file, Firebase error, GPU driver problem, 
     ctypes.windll.user32.MessageBoxW(
         0, f"Could not load the server module:\n\n{e}", "DeskView", 0x10)
     raise SystemExit(1)
+
+from firebase_admin import auth as fb_auth  # already set up by webrtc_server
 
 
 # ---------- look and feel ----------
@@ -93,10 +119,10 @@ GREY = (128, 128, 128, 255)
 
 THEME = system_theme()  # follows Windows: Settings > Personalization > Colors > Choose your mode
 COLORS = {
-    "dark":  {"ok": "#4caf50", "bad": "#ef5350", "muted": "#a0a0a0",
-              "box_bg": "#1c1c1c", "box_fg": "#e6e6e6"},
-    "light": {"ok": "#2e7d32", "bad": "#c62828", "muted": "#555555",
-              "box_bg": "#ffffff", "box_fg": "#1a1a1a"},
+    "dark":  {"ok": "#4caf50", "bad": "#ef5350", "warn": "#ffb74d", "muted": "#a0a0a0",
+              "track": "#3a3a3a", "box_bg": "#1c1c1c", "box_fg": "#e6e6e6"},
+    "light": {"ok": "#2e7d32", "bad": "#c62828", "warn": "#ef6c00", "muted": "#555555",
+              "track": "#d6d6d6", "box_bg": "#ffffff", "box_fg": "#1a1a1a"},
 }[THEME]
 
 def apply_base_colors(window):
@@ -173,6 +199,49 @@ def firebase_sign_in(email, password):
         raise RuntimeError(SIGN_IN_ERRORS.get(code, f"Sign-in failed ({code})."))
     except urllib.error.URLError:
         raise RuntimeError("No internet connection.")
+
+
+def create_account(profile):
+    """Creates the account, then saves the extra details (name, date of birth) in
+    Firestore under users/<uid>, the same record the phone app writes.
+    Runs on a background thread."""
+    result = firebase_sign_up(FIREBASE_WEB_API_KEY, profile["name"],
+                              profile["email"], profile["password"])
+    try:
+        server.db.collection("users").document(result["localId"]).set({
+            "name": profile["name"],
+            "email": result.get("email", profile["email"]),
+            "dob": profile["dob"].isoformat(),       # e.g. 2001-03-12
+            "created_at": server.firestore.SERVER_TIMESTAMP,
+        }, merge=True)
+    except Exception as e:  # the account exists either way, so don't fail the sign-up
+        server.log(f"The account was created, but its profile could not be saved: {e}")
+    return result
+
+
+def load_profile(uid):
+    """The saved name and date of birth (a date, or None) from users/<uid>."""
+    data = server.db.collection("users").document(uid).get().to_dict() or {}
+    try:
+        dob = datetime.date.fromisoformat(str(data.get("dob", "")))
+    except ValueError:
+        dob = None
+    return {"name": data.get("name", ""), "dob": dob}
+
+
+def save_profile(uid, email, name, dob):
+    """Saves the name and date of birth, and updates the name on the account itself.
+    Runs on a background thread."""
+    server.db.collection("users").document(uid).set({
+        "name": name,
+        "email": email,
+        "dob": dob.isoformat(),
+        "updated_at": server.firestore.SERVER_TIMESTAMP,
+    }, merge=True)
+    try:
+        fb_auth.update_user(uid, display_name=name)
+    except Exception as e:  # the Firestore record is the one the apps read
+        server.log(f"Could not update the account's display name: {e}")
 
 
 # ---------- saved login (a refresh token, never the password) ----------
@@ -273,7 +342,9 @@ class DeskViewApp:
         self.name_loaded = False
 
         self.build_login_frame()
+        self.build_signup_frame()
         self.build_main_frame()
+        self.build_settings_frame()
         self.show_login("Checking the saved login...")
         if START_HIDDEN:
             self.root.withdraw()  # started with Windows: live in the tray
@@ -308,6 +379,18 @@ class DeskViewApp:
                                          wraplength=420, justify="center")
         self.login_msg_label.pack()
 
+        # a way to the sign-up screen for people who don't have an account yet
+        new_here = ttk.Frame(f)
+        new_here.pack(pady=(24, 0))
+        ttk.Label(new_here, text="New to DeskView?").pack(side="left")
+        self.signup_link = ttk.Button(new_here, text="Create an account",
+                                      command=self.show_signup)
+        self.signup_link.pack(side="left", padx=(8, 0))
+
+    def build_signup_frame(self):
+        self.signup_form = SignUpForm(
+            self.root, COLORS, on_submit=self.do_sign_up, on_back=self.back_to_login)
+
     def build_main_frame(self):
         f = self.main_frame = ttk.Frame(self.root)
 
@@ -315,6 +398,8 @@ class DeskViewApp:
         top.pack(fill="x", padx=12, pady=(12, 0))
         ttk.Label(top, text="DeskView", font=("Segoe UI", 16, "bold")).pack(side="left")
         ttk.Button(top, text="Sign out", command=self.do_sign_out).pack(side="right")
+        ttk.Button(top, text="Settings", command=self.show_settings
+                   ).pack(side="right", padx=(0, 8))
         self.account_var = tk.StringVar()
         ttk.Label(f, textvariable=self.account_var).pack(anchor="w", padx=12, pady=(0, 6))
 
@@ -365,40 +450,6 @@ class DeskViewApp:
         for button in (self.grant_btn, self.revoke_btn, self.server_btn):
             button.pack(side="left", padx=(0, 6))
 
-        self.autostart_var = tk.BooleanVar(value=autostart_enabled())
-        label = "Start DeskView when I sign in to Windows"
-        if not FROZEN:
-            label += " (packaged app only)"
-        self.autostart_check = ttk.Checkbutton(
-            box, text=label, variable=self.autostart_var, command=self.toggle_autostart)
-        self.autostart_check.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        if not FROZEN:
-            self.autostart_check.state(["disabled"])
-
-        ttk.Label(box, text="Name shown on your phone:").grid(
-            row=4, column=0, columnspan=2, sticky="w")
-        name_row = ttk.Frame(box)
-        name_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(2, 10))
-        name_row.columnconfigure(0, weight=1)
-        self.name_var = tk.StringVar()
-        self.name_entry = ttk.Entry(name_row, textvariable=self.name_var)
-        self.name_entry.grid(row=0, column=0, sticky="ew")
-        self.name_entry.bind("<Return>", lambda e: self.do_save_name())
-        ttk.Button(name_row, text="Save name", command=self.do_save_name).grid(
-            row=0, column=1, padx=(8, 0))
-
-        self.view_pause_until = 0.0  # while a change is being saved, don't read the old value back
-        self.view_only_var = tk.BooleanVar(value=False)
-        self.view_lock_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            box, text="View only: the phone can watch but can't move the mouse or type",
-            variable=self.view_only_var, command=self.do_save_view_options,
-        ).grid(row=6, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(
-            box, text="Only this laptop can change the view-only setting",
-            variable=self.view_lock_var, command=self.do_save_view_options,
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
         # ----- Folders -----
         folders_tab = ttk.Frame(tabs, padding=10)
         tabs.add(folders_tab, text="  Folders  ")
@@ -432,12 +483,106 @@ class DeskViewApp:
 
     def show_login(self, message="", error=False):
         self.main_frame.pack_forget()
+        self.signup_form.pack_forget()
+        self.settings.pack_forget()
         self.login_frame.pack(fill="both", expand=True)
         self.set_login_msg(message, error)
 
+    def show_signup(self):
+        self.main_frame.pack_forget()
+        self.login_frame.pack_forget()
+        self.settings.pack_forget()
+        self.signup_form.set_message("")
+        self.signup_form.pack(fill="both", expand=True)
+        self.signup_form.name_entry.focus_set()
+
+    def back_to_login(self):
+        self.show_login()
+
     def show_main(self):
         self.login_frame.pack_forget()
+        self.signup_form.pack_forget()
+        self.settings.pack_forget()
         self.main_frame.pack(fill="both", expand=True)
+
+    # ---------- settings ----------
+
+    def build_settings_frame(self):
+        self.settings = SettingsFrame(
+            self.root, COLORS, can_autostart=FROZEN,
+            on_back=self.show_main,
+            on_save_profile=self.do_save_profile,
+            on_send_reset=self.do_send_reset,
+            on_view_options=self.do_save_view_options,
+            on_autostart=self.toggle_autostart,
+            on_save_name=self.do_save_name,
+        )
+        # the variables the rest of the app already reads and writes
+        self.view_only_var = self.settings.view_only_var
+        self.view_lock_var = self.settings.view_lock_var
+        self.autostart_var = self.settings.autostart_var
+        self.name_var = self.settings.name_var
+        self.view_pause_until = 0.0  # while a change is being saved, don't read the old value back
+        self.autostart_var.set(autostart_enabled())
+
+    def show_settings(self):
+        if not self.user:
+            return
+        self.main_frame.pack_forget()
+        self.settings.set_profile(self.user["email"], "", None)
+        self.settings.set_profile_message("")
+        self.settings.set_password_message("")
+        self.settings.pack(fill="both", expand=True)
+        uid = self.user["uid"]
+        self.run_bg(lambda: load_profile(uid), self.after_profile_loaded)
+
+    def after_profile_loaded(self, profile, error):
+        if not self.user:
+            return
+        if error:
+            self.settings.set_profile_message(f"Could not load your details: {error}", True)
+            return
+        self.settings.set_profile(self.user["email"], profile["name"], profile["dob"])
+
+    def do_save_profile(self, name, dob):
+        user = self.user
+        if not user:
+            return
+        self.settings.set_busy(True)
+        self.settings.set_profile_message("Saving...")
+        self.run_bg(lambda: save_profile(user["uid"], user["email"], name, dob),
+                    self.after_save_profile)
+
+    def after_save_profile(self, _result, error):
+        self.settings.set_busy(False)
+        if error:
+            self.settings.set_profile_message(f"Could not save: {error}", True)
+            return
+        self.settings.set_profile_message("Details saved.")
+        server.log("Account details saved")
+
+    def do_send_reset(self):
+        user = self.user
+        if not user:
+            return
+        if not messagebox.askyesno(
+                "DeskView", f"Send a password reset email to {user['email']}?"):
+            return
+        self.settings.set_busy(True)
+        self.settings.set_password_message("Sending...")
+        email = user["email"]
+        self.run_bg(lambda: firebase_send_password_reset(FIREBASE_WEB_API_KEY, email),
+                    self.after_send_reset)
+
+    def after_send_reset(self, _result, error):
+        self.settings.set_busy(False)
+        if error:
+            self.settings.set_password_message(str(error), True)
+            return
+        email = self.user["email"] if self.user else "your email"
+        self.settings.set_password_message(
+            f"We sent a link to {email}. Open it to choose a new password "
+            "(check your spam folder if you can't find it).")
 
     # ---------- helpers ----------
 
@@ -483,6 +628,10 @@ class DeskViewApp:
     def try_restore(self):
         if self.user:
             return
+        if not FIREBASE_WEB_API_KEY:
+            self.set_login_msg(CONFIG_HELP, True)
+            self.ensure_visible()
+            return
         self.run_bg(restore_login, self.after_restore)
 
     def after_restore(self, user, error):
@@ -502,8 +651,8 @@ class DeskViewApp:
     def do_sign_in(self):
         email = self.email_var.get().strip()
         password = self.password_var.get()
-        if "PASTE" in FIREBASE_WEB_API_KEY:
-            self.set_login_msg("Set FIREBASE_WEB_API_KEY at the top of app.py first.", True)
+        if not FIREBASE_WEB_API_KEY:
+            self.set_login_msg(CONFIG_HELP, True)
             return
         if not email or not password:
             self.set_login_msg("Enter your email and password.", True)
@@ -520,6 +669,26 @@ class DeskViewApp:
             return
         email = result.get("email", "")
         save_login(email, result.get("refreshToken", ""))
+        self.enter_main({"email": email, "uid": result["localId"]})
+
+    # ---------- sign up ----------
+
+    def do_sign_up(self, profile):
+        if not FIREBASE_WEB_API_KEY:
+            self.signup_form.set_message(CONFIG_HELP, True)
+            return
+        self.signup_form.set_message("Creating your account...")
+        self.set_busy(True)
+        self.run_bg(lambda: create_account(profile), self.after_sign_up)
+
+    def after_sign_up(self, result, error):
+        self.set_busy(False)
+        if error:
+            self.signup_form.set_message(str(error), True)
+            return
+        email = result.get("email", "")
+        save_login(email, result.get("refreshToken", ""))
+        self.signup_form.clear()
         self.enter_main({"email": email, "uid": result["localId"]})
 
     def enter_main(self, user):
@@ -563,6 +732,7 @@ class DeskViewApp:
         self.devices = []
         self.last_rows = None
         self.access_cache = False
+        self.name_loaded = False
         server.log("Signed out")
         self.show_login(message, error)
         self.ensure_visible()
@@ -767,6 +937,8 @@ class DeskViewApp:
 
     def refresh_ui(self):
         self.login_btn.configure(state="disabled" if self.busy else "normal")
+        self.signup_link.configure(state="disabled" if self.busy else "normal")
+        self.signup_form.set_busy(self.busy)
         if not self.user:
             return
         running = self.runner.running

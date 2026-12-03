@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import http.client
 import io
+import ipaddress
 import json
 import os
 import platform
@@ -15,6 +17,7 @@ import threading
 import time
 import uuid
 import zlib
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 
 import firebase_admin
 import psutil
@@ -949,8 +952,22 @@ def attach_info_channel(channel):
             elif op == "wifi_scan":
                 log("Phone asked for the nearby Wi-Fi networks")
                 reply(op=op, id=req, data=await asyncio.to_thread(scan_wifi))
+            elif op == "lan_scan":
+                log("Phone asked for the devices on the network")
+                reply(op=op, id=req, data=await run_exclusive("lan", scan_lan))
+            elif op == "speed_latency":
+                log("Phone started an internet speed test")
+                reply(op=op, id=req, data=await run_exclusive("speed", speed_latency))
+            elif op == "speed_down":
+                reply(op=op, id=req, data=await run_exclusive("speed", speed_download))
+            elif op == "speed_up":
+                reply(op=op, id=req, data=await run_exclusive("speed", speed_upload))
+            elif op == "network_history":
+                reply(op=op, id=req, data=network_monitor.snapshot())
             else:
                 reply(op="error", id=req, message="Unknown request")
+        except RuntimeError as e:  # plain-language messages written in this file
+            reply(op="error", id=req, message=str(e))
         except Exception as e:
             log(f"Could not read the details: {e}")
             reply(op="error", id=req, message="The laptop could not read that information")
@@ -979,6 +996,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 $rows = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | ForEach-Object {
   @{ alias = [string]$_.InterfaceAlias
      ipv4 = [string]($_.IPv4Address | Select-Object -First 1).IPAddress
+     prefix = [int]($_.IPv4Address | Select-Object -First 1).PrefixLength
      gateway = [string]($_.IPv4DefaultGateway | Select-Object -First 1).NextHop
      dns = @($_.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) } })
 ConvertTo-Json -InputObject @{ rows = $rows } -Depth 5 -Compress
@@ -1295,6 +1313,403 @@ def scan_wifi():
     advice = channel_advice(me.get("band"), me.get("channel"), aps, (me.get("bssid") or "").lower())
     return {"networks": networks[:20], "total": len(networks), "advice": advice,
             "read_at": time.strftime("%H:%M")}
+
+# ---------- network tools (read-only) ----------
+# Who is on your network, how fast your internet is, and a record of outages and data use.
+# These only look and measure. Nothing is blocked, changed or started on any device.
+
+SPEED_HOST = "speed.cloudflare.com"  # Cloudflare's public speed test
+SPEED_HEADERS = {"User-Agent": "Mozilla/5.0 (DeskView speed test)"}
+HISTORY_FILE = os.path.join(BASE_DIR, "network_history.json")
+history_lock = threading.Lock()
+_busy_ops = set()
+
+
+async def run_exclusive(name, fn):
+    """Runs a slow measurement in a worker thread, one at a time per kind."""
+    if name in _busy_ops:
+        raise RuntimeError("That check is already running")
+    _busy_ops.add(name)
+    try:
+        return await asyncio.to_thread(fn)
+    finally:
+        _busy_ops.discard(name)
+
+
+# --- devices on the network ---
+
+def _poke_addresses(addresses):
+    """Sends one tiny packet to each address. For an address on your own network, Windows first
+    asks 'who has this IP?', and every device that exists answers. That fills Windows' own address
+    list, which is then read. Nothing is installed or changed on any device."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setblocking(False)
+        for ip in addresses:
+            try:
+                s.sendto(b"\x00", (ip, 9))
+            except OSError:
+                pass
+
+
+def _read_arp(local_ip):
+    """The addresses Windows has learned on this laptop's own network."""
+    done = subprocess.run(
+        ["arp", "-a"], capture_output=True, text=True, errors="replace",
+        timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    found, in_our_block = {}, False
+    for line in done.stdout.splitlines():
+        text = line.strip()
+        if text.lower().startswith("interface:"):
+            parts = text.split()
+            in_our_block = len(parts) > 1 and parts[1] == local_ip
+            continue
+        if not in_our_block:
+            continue
+        parts = text.split()
+        if len(parts) < 2:
+            continue
+        ip, mac = parts[0], parts[1].lower().replace("-", ":")
+        if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
+            continue
+        if not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac) or mac == "ff:ff:ff:ff:ff:ff":
+            continue
+        if int(ip.split(".")[0]) >= 224:  # multicast and broadcast entries
+            continue
+        found[ip] = mac
+    return found
+
+
+def _hostname(ip):
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+    except OSError:
+        return None
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", name):
+        return None
+    return name.split(".")[0]
+
+
+def scan_lan():
+    """Lists the devices that answer on this laptop's network. Takes about 10 seconds."""
+    me = read_wifi_connection()
+    local_ip, gateway = me.get("local_ip"), me.get("router_ip")
+    if not local_ip:
+        raise RuntimeError("The laptop is not connected to a network")
+    row = next((r for r in network_config() if r.get("ipv4") == local_ip), None)
+    prefix = int((row or {}).get("prefix") or 24)
+    network = ipaddress.ip_network(f"{local_ip}/{prefix}", strict=False)
+    if network.num_addresses > 256:  # a very large network: scan the part around this laptop
+        network = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+    hosts = [str(h) for h in network.hosts() if str(h) != local_ip]
+
+    for _ in range(2):
+        _poke_addresses(hosts)
+        time.sleep(1.2)
+    found = {ip: mac for ip, mac in _read_arp(local_ip).items()
+             if ipaddress.ip_address(ip) in network}
+
+    pool = ThreadPoolExecutor(max_workers=16)
+    futures = {ip: pool.submit(_hostname, ip) for ip in found}
+    wait_for_futures(list(futures.values()), timeout=6)
+
+    def name_of(future):
+        try:
+            return future.result() if future.done() else None
+        except Exception:
+            return None
+
+    names = {ip: name_of(f) for ip, f in futures.items()}
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    devices = [{
+        "ip": ip,
+        "mac": mac,
+        "name": names.get(ip),
+        "role": "router" if ip == gateway else None,
+        "private_mac": mac[1] in "26ae",  # a randomised address, as phones use for privacy
+    } for ip, mac in found.items()]
+    devices.append({"ip": local_ip, "mac": None, "name": platform.node(),
+                    "role": "this laptop", "private_mac": False})
+    devices.sort(key=lambda d: tuple(int(p) for p in d["ip"].split(".")))
+    return {"devices": devices[:120], "total": len(devices), "network": str(network),
+            "read_at": time.strftime("%H:%M")}
+
+
+# --- speed test ---
+
+def speed_latency():
+    """How quickly the speed test server answers, over one open connection."""
+    times = []
+    try:
+        conn = http.client.HTTPSConnection(SPEED_HOST, timeout=8)
+        try:
+            for i in range(7):
+                started = time.perf_counter()
+                conn.request("GET", "/__down?bytes=0", headers=SPEED_HEADERS)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status != 200:
+                    raise RuntimeError(f"The speed test server answered {resp.status}")
+                if i > 0:  # the first request also sets up the connection
+                    times.append((time.perf_counter() - started) * 1000)
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException) as e:
+        raise RuntimeError(f"Could not reach the speed test server ({e})")
+    jitter = sum(abs(a - b) for a, b in zip(times, times[1:])) / (len(times) - 1)
+    return {"latency_ms": round(sorted(times)[len(times) // 2]), "jitter_ms": round(jitter, 1)}
+
+
+def speed_download(seconds=8, streams=4, cap_bytes=150_000_000):
+    """Downloads test data for a few seconds (stopping early at 150 MB) and reports the speed."""
+    started = time.perf_counter()
+    deadline = started + seconds
+    total, lock, problems = [0], threading.Lock(), []
+
+    def worker():
+        try:
+            while time.perf_counter() < deadline and total[0] < cap_bytes:
+                conn = http.client.HTTPSConnection(SPEED_HOST, timeout=10)
+                try:
+                    conn.request("GET", "/__down?bytes=25000000", headers=SPEED_HEADERS)
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        raise RuntimeError(f"The speed test server answered {resp.status}")
+                    while time.perf_counter() < deadline and total[0] < cap_bytes:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        with lock:
+                            total[0] += len(chunk)
+                finally:
+                    conn.close()
+        except Exception as e:
+            problems.append(e)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(streams)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=seconds + 15)
+    if total[0] == 0:
+        detail = str(problems[0]) if problems else "no data arrived"
+        raise RuntimeError(f"The speed test could not download anything ({detail})")
+    elapsed = max(0.5, time.perf_counter() - started)
+    return {"down_mbps": round(total[0] * 8 / 1e6 / elapsed, 1), "down_mb": round(total[0] / 1e6, 1)}
+
+
+def speed_upload(seconds=6, streams=3, cap_bytes=60_000_000):
+    """Uploads random test data for a few seconds (stopping early at 60 MB) and reports the speed."""
+    started = time.perf_counter()
+    deadline = started + seconds
+    payload = os.urandom(2_000_000)  # random data, so compression can't make it look faster
+    total, lock, problems = [0], threading.Lock(), []
+    headers = {**SPEED_HEADERS, "Content-Type": "application/octet-stream"}
+
+    def worker():
+        try:
+            while time.perf_counter() < deadline and total[0] < cap_bytes:
+                conn = http.client.HTTPSConnection(SPEED_HOST, timeout=20)
+                try:
+                    conn.request("POST", "/__up", body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status != 200:
+                        raise RuntimeError(f"The speed test server answered {resp.status}")
+                finally:
+                    conn.close()
+                with lock:
+                    total[0] += len(payload)
+        except Exception as e:
+            problems.append(e)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(streams)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=seconds + 25)
+    if total[0] == 0:
+        detail = str(problems[0]) if problems else "nothing was accepted"
+        raise RuntimeError(f"The speed test could not upload anything ({detail})")
+    elapsed = max(0.5, time.perf_counter() - started)  # uploads finishing after the deadline still count
+    return {"up_mbps": round(total[0] * 8 / 1e6 / elapsed, 1), "up_mb": round(total[0] / 1e6, 1)}
+
+
+# --- outages and data use ---
+
+class NetworkMonitor:
+    """Quietly records internet outages and daily data use while the server runs."""
+
+    CHECK_EVERY = 10  # seconds between checks
+    SAVE_EVERY = 300  # seconds between saves to disk
+
+    def __init__(self):
+        self._thread = None
+        self._stop = threading.Event()
+        self._data = {"first_seen": None, "saved_at": None, "days": {}, "outages": []}
+        self._counters = None
+        self._fails = 0
+        self._first_fail = None
+        self.online = None  # None until the first check
+        self.since = None
+
+    def start(self):
+        self._stop.clear()
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._load()
+        self._counters, self._fails, self._first_fail = None, 0, None
+        self.online, self.since = None, None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._save()
+
+    # -- saved file --
+
+    def _load(self):
+        try:
+            with open(HISTORY_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        with history_lock:
+            self._data = {
+                "first_seen": data.get("first_seen") or time.time(),
+                "saved_at": data.get("saved_at"),
+                "days": data.get("days") or {},
+                "outages": data.get("outages") or [],
+            }
+            for outage in self._data["outages"]:
+                if outage.get("end") is None:  # DeskView was closed during that outage
+                    outage["end"] = self._data["saved_at"] or outage["start"]
+
+    def _save(self):
+        with history_lock:
+            self._data["saved_at"] = time.time()
+            cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - 30 * 86400))
+            self._data["days"] = {d: v for d, v in self._data["days"].items() if d >= cutoff}
+            self._data["outages"] = self._data["outages"][-200:]
+            tmp = HISTORY_FILE + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f)
+                os.replace(tmp, HISTORY_FILE)
+            except OSError:
+                pass
+
+    # -- the checking loop --
+
+    def _run(self):
+        last_save = time.time()
+        while not self._stop.is_set():
+            started = time.time()
+            try:
+                self._count_data()
+                self._check()
+            except Exception as e:
+                log(f"Network monitor: {e}")
+            if time.time() - last_save > self.SAVE_EVERY:
+                self._save()
+                last_save = time.time()
+            self._stop.wait(max(1.0, self.CHECK_EVERY - (time.time() - started)))
+        self._save()
+
+    def _count_data(self):
+        down = up = 0
+        for name, c in psutil.net_io_counters(pernic=True).items():
+            lowered = name.lower()
+            if "loopback" in lowered or "pseudo" in lowered:
+                continue
+            down += c.bytes_recv
+            up += c.bytes_sent
+        last, self._counters = self._counters, (down, up)
+        if last is None:
+            return
+        gained_down = down - last[0] if down >= last[0] else down  # counters restart after a reboot
+        gained_up = up - last[1] if up >= last[1] else up
+        day = time.strftime("%Y-%m-%d")
+        with history_lock:
+            entry = self._data["days"].setdefault(day, {"down": 0, "up": 0})
+            entry["down"] += gained_down
+            entry["up"] += gained_up
+
+    @staticmethod
+    def _internet_ok():
+        try:
+            with socket.create_connection((INTERNET_TEST_IP, 53), timeout=2):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _cause():
+        """The internet, or the Wi-Fi and router? Asks the router once."""
+        try:
+            info = read_wifi_connection()
+            router = info.get("router_ip")
+            if router and _ping_stats(router, 2)["received"] > 0:
+                return "internet"
+            return "wifi"
+        except Exception:
+            return "unknown"
+
+    def _check(self):
+        now = time.time()
+        if self._internet_ok():
+            self._fails, self._first_fail = 0, None
+            with history_lock:
+                outages = self._data["outages"]
+                was_down = bool(outages) and outages[-1]["end"] is None
+                if was_down:
+                    outages[-1]["end"] = now
+            if was_down or self.online is not True:
+                self.online, self.since = True, now
+            if was_down:
+                self._save()
+            return
+        if self._fails == 0:
+            self._first_fail = now
+        self._fails += 1
+        if self._fails >= 2 and self.online is not False:  # two misses in a row = an outage
+            cause = self._cause()
+            with history_lock:
+                self._data["outages"].append({"start": self._first_fail, "end": None, "cause": cause})
+            self.online, self.since = False, self._first_fail
+            self._save()
+
+    # -- what the phone sees --
+
+    def snapshot(self):
+        now = time.time()
+        with history_lock:
+            days = [{"date": d, "down": v.get("down", 0), "up": v.get("up", 0)}
+                    for d, v in sorted(self._data["days"].items())][-14:]
+            outages = [dict(o) for o in self._data["outages"]]
+            first_seen = self._data["first_seen"] or now
+        window_start = max(now - 86400, first_seen)
+        window = now - window_start
+        downtime = 0.0
+        for o in outages:
+            end = o["end"] if o["end"] is not None else now
+            overlap = min(end, now) - max(o["start"], window_start)
+            if overlap > 0:
+                downtime += overlap
+        return {
+            "online": self.online,
+            "since": self.since,
+            "now": now,
+            "monitoring_since": first_seen,
+            "availability_24h": round(max(0.0, 100 - downtime / window * 100), 2) if window >= 300 else None,
+            "days": days,
+            "outages": list(reversed(outages[-20:])),
+        }
+
+
+network_monitor = NetworkMonitor()
 
 # ---------- shared folders + file transfer ----------
 # The phone can only see the folders listed in shared_folders.json, which you
@@ -1784,6 +2199,7 @@ async def main():
         start_listeners(loop)
         await asyncio.to_thread(live.access_ready.wait, 15)
         await asyncio.to_thread(set_online, True)
+        network_monitor.start()  # records outages and data use while the server runs
         log("Server started")
         while True:
             try:
@@ -1794,6 +2210,7 @@ async def main():
                 log(f"Session error: {e}")
                 await asyncio.sleep(3)
     finally:
+        network_monitor.stop()
         stop_listeners()
         try:
             await asyncio.to_thread(set_online, False)
