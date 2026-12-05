@@ -1,13 +1,14 @@
 @echo off
 rem Run this from the Anaconda Prompt with the deskview environment active.
+rem config.ini and serviceAccountKey.json must be in this folder when you build.
 pip install pyinstaller
-pyinstaller --noconfirm --clean --windowed --name DeskView ^
+pyinstaller --noconfirm --clean --onefile --windowed --name DeskView ^
   --collect-all aiortc --collect-all av --collect-all aioice --collect-all pylibsrtp ^
   --collect-all pystray --collect-all keyring --collect-all google.cloud.firestore_v1 ^
   --collect-all sv_ttk ^
   --hidden-import win32ctypes.core ^
+  --add-data "config.ini;." ^
+  --add-data "serviceAccountKey.json;." ^
   app.py
-copy /Y serviceAccountKey.json dist\DeskView\
-copy /Y device_id.txt dist\DeskView\
 echo.
-echo Done. Copy the dist\DeskView folder to C:\DeskView and run DeskView.exe from there.
+echo Done. dist\DeskView.exe is the only file you need. Copy it anywhere and run it.

@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [('deskview.ico', '.'), ('assets/BebasNeue-Regular.ttf', 'assets')]
 binaries = []
 hiddenimports = ['win32ctypes.core']
 tmp_ret = collect_all('aiortc')
@@ -51,6 +51,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['deskview.ico'],
 )
 coll = COLLECT(
     exe,

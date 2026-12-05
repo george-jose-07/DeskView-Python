@@ -12,6 +12,9 @@ import urllib.error
 import urllib.request
 from tkinter import ttk
 
+import ui_kit
+from ui_kit import Panel, RoundButton, RoundEntry
+
 MONTHS = ["January", "February", "March", "April", "May", "June",
           "July", "August", "September", "October", "November", "December"]
 MIN_PASSWORD = 8
@@ -106,7 +109,7 @@ def password_strength(password):
 
 # ---------- the form ----------
 
-class SignUpForm(ttk.Frame):
+class SignUpForm(tk.Frame):
     """Name, email, password (with a strength bar) and date of birth.
 
     on_submit(profile) is called with {"name", "email", "password", "dob"} once
@@ -114,105 +117,101 @@ class SignUpForm(ttk.Frame):
     """
 
     def __init__(self, parent, colors, on_submit, on_back):
-        super().__init__(parent, padding=24)
+        super().__init__(parent, bg=colors["background"])
         self.colors = colors
         self.on_submit = on_submit
+        pal = colors
+        panel = pal["panel"]
 
-        ttk.Label(self, text="Create your account",
-                  font=("Segoe UI", 20, "bold")).pack(pady=(10, 2))
-        ttk.Label(self, text="Sign up to add this laptop to your account"
-                  ).pack(pady=(0, 18))
+        card = Panel(self, pal, pad=26, width=440)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+        b = card.body
+
+        head = tk.Frame(b, bg=panel)
+        head.pack(fill="x")
+        self.logo = ui_kit.load_logo(48)
+        tk.Label(head, image=self.logo, bg=panel).pack(side="left")
+        titles = tk.Frame(head, bg=panel)
+        titles.pack(side="left", padx=(12, 0))
+        tk.Label(titles, text="Create your account", font=ui_kit.display(28),
+                 fg=pal["text"], bg=panel).pack(anchor="w")
+        ui_kit.label(titles, "Sign up to add this laptop to your account", 9,
+                     fg=pal["muted"]).pack(anchor="w")
 
         self.name_var = tk.StringVar()
         self.email_var = tk.StringVar()
         self.password_var = tk.StringVar()
-        self.show_var = tk.BooleanVar(value=False)
         self.day_var = tk.StringVar()
         self.month_var = tk.StringVar()
         self.year_var = tk.StringVar()
 
-        form = ttk.Frame(self)
-        form.pack(fill="x")
-        form.columnconfigure(1, weight=1)
-        pad = {"padx": (12, 0), "sticky": "ew"}
+        def field(text, **kw):
+            ui_kit.label(b, text, 9, fg=pal["muted"]).pack(anchor="w", pady=(14, 4))
+            entry = RoundEntry(b, pal, **kw)
+            entry.pack(fill="x")
+            return entry
 
-        ttk.Label(form, text="Full name").grid(row=0, column=0, sticky="w", pady=5)
-        self.name_entry = ttk.Entry(form, textvariable=self.name_var)
-        self.name_entry.grid(row=0, column=1, **pad)
-
-        ttk.Label(form, text="Email").grid(row=1, column=0, sticky="w", pady=5)
-        self.email_entry = ttk.Entry(form, textvariable=self.email_var)
-        self.email_entry.grid(row=1, column=1, **pad)
-
-        ttk.Label(form, text="Password").grid(row=2, column=0, sticky="w", pady=5)
-        self.password_entry = ttk.Entry(form, textvariable=self.password_var, show="*")
-        self.password_entry.grid(row=2, column=1, **pad)
+        self.name_entry = field("Full name", textvariable=self.name_var)
+        self.email_entry = field("Email", textvariable=self.email_var)
+        self.password_entry = field("Password", textvariable=self.password_var, reveal=True)
 
         # strength bar: four segments that fill and change colour
-        meter = ttk.Frame(form)
-        meter.grid(row=3, column=1, padx=(12, 0), sticky="w", pady=(2, 0))
-        background = ttk.Style().lookup("TFrame", "background") or "#1c1c1c"
-        self.meter = tk.Canvas(meter, width=148, height=6, highlightthickness=0,
-                               bd=0, bg=background)
+        meter = tk.Frame(b, bg=panel)
+        meter.pack(fill="x", pady=(8, 0))
+        self.meter = tk.Canvas(meter, width=148, height=6, highlightthickness=0, bd=0, bg=panel)
         self.meter.pack(side="left")
-        self.strength_label = ttk.Label(meter, text="")
+        self.strength_label = ui_kit.label(meter, "", 9, fg=pal["muted"])
         self.strength_label.pack(side="left", padx=(10, 0))
 
-        ttk.Checkbutton(form, text="Show password", variable=self.show_var,
-                        command=self.toggle_password
-                        ).grid(row=4, column=1, padx=(12, 0), sticky="w", pady=(4, 0))
-
-        ttk.Label(form, text="Date of birth").grid(row=5, column=0, sticky="w", pady=(8, 5))
-        dob = ttk.Frame(form)
-        dob.grid(row=5, column=1, padx=(12, 0), pady=(8, 5), sticky="w")
+        ui_kit.label(b, "Date of birth", 9, fg=pal["muted"]).pack(anchor="w", pady=(14, 4))
+        dob = tk.Frame(b, bg=panel)
+        dob.pack(anchor="w")
         today = datetime.date.today()
         ttk.Combobox(dob, textvariable=self.day_var, state="readonly", width=4,
                      values=[str(d) for d in range(1, 32)]).pack(side="left")
         ttk.Combobox(dob, textvariable=self.month_var, state="readonly", width=11,
-                     values=MONTHS).pack(side="left", padx=6)
+                     values=MONTHS).pack(side="left", padx=8)
         ttk.Combobox(dob, textvariable=self.year_var, state="readonly", width=6,
                      values=[str(y) for y in range(today.year, 1899, -1)]).pack(side="left")
 
-        self.submit_btn = ttk.Button(self, text="Create account", command=self.submit)
-        self.submit_btn.pack(pady=(18, 6), ipadx=12)
+        self.submit_btn = RoundButton(b, pal, "Create account", self.submit,
+                                      kind="primary", height=44)
+        self.submit_btn.pack(fill="x", pady=(22, 0))
         self.message = tk.StringVar()
-        self.message_label = ttk.Label(self, textvariable=self.message,
-                                       wraplength=420, justify="center")
-        self.message_label.pack()
+        self.message_label = ui_kit.label(b, "", 9, fg=pal["muted"], textvariable=self.message,
+                                          wraplength=380, justify="center")
+        self.message_label.pack(pady=(8, 0))
 
-        back = ttk.Frame(self)
-        back.pack(pady=(14, 0))
-        ttk.Label(back, text="Already have an account?").pack(side="left")
-        ttk.Button(back, text="Sign in", command=on_back).pack(side="left", padx=(8, 0))
+        back = tk.Frame(b, bg=panel)
+        back.pack(pady=(6, 0))
+        ui_kit.label(back, "Already have an account?", 9, fg=pal["muted"]).pack(side="left")
+        RoundButton(back, pal, "Sign in", on_back, kind="link", height=28, padx=8,
+                    size=9).pack(side="left")
 
         for entry in (self.name_entry, self.email_entry, self.password_entry):
-            entry.bind("<Return>", lambda e: self.submit())
+            entry.entry.bind("<Return>", lambda e: self.submit())
         self.password_var.trace_add("write", lambda *args: self.update_strength())
         self.update_strength()
 
     # ----- small helpers -----
 
-    def toggle_password(self):
-        self.password_entry.configure(show="" if self.show_var.get() else "*")
-
     def update_strength(self):
         score, label = password_strength(self.password_var.get())
         color = (self.colors["bad"] if score <= 1
-                 else self.colors["warn"] if score == 2 else self.colors["ok"])
+                 else self.colors["warn"] if score == 2 else self.colors["good"])
         self.meter.delete("all")
         for i in range(4):
             x = i * 40
             self.meter.create_rectangle(
                 x, 0, x + 36, 6, width=0,
-                fill=color if i < score else self.colors["track"])
+                fill=color if i < score else self.colors["line"])
         self.strength_label.configure(
             text=label or f"Use at least {MIN_PASSWORD} characters",
-            foreground=color if label else self.colors["muted"])
+            fg=color if label else self.colors["muted"])
 
     def set_message(self, text, error=False):
         self.message.set(text)
-        self.message_label.configure(
-            foreground=self.colors["bad"] if error else self.colors["muted"])
+        self.message_label.configure(fg=self.colors["bad"] if error else self.colors["muted"])
 
     def set_busy(self, busy):
         self.submit_btn.configure(state="disabled" if busy else "normal")
@@ -221,8 +220,7 @@ class SignUpForm(ttk.Frame):
         for var in (self.name_var, self.email_var, self.password_var,
                     self.day_var, self.month_var, self.year_var):
             var.set("")
-        self.show_var.set(False)
-        self.toggle_password()
+        self.password_entry.reset_reveal()
         self.set_message("")
 
     # ----- checking and sending -----
