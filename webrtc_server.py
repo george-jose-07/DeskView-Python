@@ -35,7 +35,9 @@ if getattr(sys, "frozen", False):  # running as a packaged .exe
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-cred = credentials.Certificate(os.path.join(BASE_DIR, "serviceAccountKey.json"))
+_key_outside = os.path.join(BASE_DIR, "serviceAccountKey.json")
+_key_inside = os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "serviceAccountKey.json")
+cred = credentials.Certificate(_key_outside if os.path.exists(_key_outside) else _key_inside)
 firebase_admin.initialize_app(cred)
 db = firestore.client()
 

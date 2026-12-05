@@ -43,21 +43,36 @@ START_HIDDEN = "--hidden" in sys.argv       # set by the "start with Windows" en
 # The folder that holds DeskView.exe (or app.py when running from source)
 APP_DIR = (os.path.dirname(sys.executable) if FROZEN
            else os.path.dirname(os.path.abspath(__file__)))
-CONFIG_FILE = os.path.join(APP_DIR, "config.ini")
-CONFIG_HELP = ("config.ini was not found or has no web_api_key.\n"
-               f"Create it in {APP_DIR} (copy config.ini) and restart DeskView.")
+
+# config.ini is packed INSIDE DeskView.exe when it is built (see build.bat), so the
+# .exe needs no extra file. A config.ini placed next to the .exe (or app.py) is read
+# first, so the key can be changed without rebuilding.
+CONFIG_NAME = "config.ini"
+CONFIG_FILE = os.path.join(APP_DIR, CONFIG_NAME)            # optional override
+BUNDLED_CONFIG_FILE = resource_path(CONFIG_NAME)            # inside the .exe
+if FROZEN:
+    CONFIG_HELP = ("This build of DeskView has no web_api_key in its config.ini.\n"
+                   "Add the key to config.ini and rebuild with build.bat.")
+else:
+    CONFIG_HELP = ("config.ini was not found or has no web_api_key.\n"
+                   f"Create it in {APP_DIR} (copy config.ini.example) and restart DeskView.")
 
 
 def load_web_api_key():
     """Reads the Firebase Web API key from config.ini, so it isn't in the code.
-    (Firebase console -> Project settings -> General -> "Web API Key")"""
-    parser = configparser.ConfigParser()
-    try:
-        if not parser.read(CONFIG_FILE, encoding="utf-8"):
-            return ""
-        return parser.get("firebase", "web_api_key", fallback="").strip().strip('"')
-    except configparser.Error:
-        return ""
+    (Firebase console -> Project settings -> General -> "Web API Key")
+    Looks next to the program first, then at the copy packed inside the .exe."""
+    for path in (CONFIG_FILE, BUNDLED_CONFIG_FILE):
+        parser = configparser.ConfigParser()
+        try:
+            if not parser.read(path, encoding="utf-8"):
+                continue
+            key = parser.get("firebase", "web_api_key", fallback="").strip().strip('"')
+        except configparser.Error:
+            continue
+        if key:
+            return key
+    return ""
 
 
 FIREBASE_WEB_API_KEY = load_web_api_key()
