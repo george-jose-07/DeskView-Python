@@ -1,7 +1,6 @@
 # Python cache and compiled files
 __pycache__/
 *.py[cod]
-*$py.class
 
 # Virtual environments
 .venv/
@@ -11,25 +10,19 @@ env/
 # PyInstaller build output
 /build/
 /dist/
-*.manifest
-*.spec.bak
 
-# Logs and temporary files
+# Secrets: never commit these
+config.ini
+serviceAccountKey.json
+
+# Per-laptop runtime data
+device_id.txt
+shared_folders.json
+network_history.json
+prefs.json
 *.log
 *.tmp
 *.bak
-shared_folders.json
-network_history.json
-
-# Local machine-specific/runtime data
-/device_id.txt
-**/device_id.txt
-prefs.json
-
-# Secrets - never commit service account credentials
-/serviceAccountKey.json
-**/serviceAccountKey.json
-*.ini
 
 # Editor / OS files
 .vscode/
